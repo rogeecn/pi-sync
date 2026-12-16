@@ -5,9 +5,15 @@ import {
 } from "../src/settings-filter.ts";
 import { DEFAULT_SETTINGS_IGNORE_KEYS as ignoreKeys } from "../src/store.ts";
 
-test("noise filtering removes only top-level ignored keys and formats JSON", () => {
-  const keep = { theme: "dark", nested: { lastChangelogVersion: "1" } };
-  const raw = JSON.stringify({ ...keep, lastChangelogVersion: "2", radiusIntroShown: false, extensionChangelogVersions: {} });
+test("noise filtering removes top-level ignored keys and packages, and formats JSON", () => {
+  const keep = { theme: "dark", nested: { lastChangelogVersion: "1", packages: ["nested"] } };
+  const raw = JSON.stringify({
+    ...keep,
+    packages: ["npm:example"],
+    lastChangelogVersion: "2",
+    radiusIntroShown: false,
+    extensionChangelogVersions: {},
+  });
   assert.equal(stripSettingsNoise(raw, ignoreKeys), JSON.stringify(keep, null, 2) + "\n");
   assert.equal(stripSettingsNoise(raw, ["theme"]).includes('"theme"'), false);
 });
@@ -32,32 +38,20 @@ test("self-package detection covers npm, git, local checkout, and hinted sources
   assert.ok(isSelfPackageEntry({ source: "/work/renamed" }, ["/work/renamed"]));
 });
 
-test("pull restores local machine keys and preserves the complete self-package object", () => {
+test("pull restores local machine keys and preserves all local packages without importing remote packages", () => {
   const self = { source: "npm:@rogeecn/pi-sync", extensions: ["./src/index.ts"] };
   const local = {
-    theme: "local", packages: [self, "npm:other"], lastChangelogVersion: "1",
+    theme: "local", packages: [self, "npm:local-only"], lastChangelogVersion: "1",
     extensionChangelogVersions: { example: "1" }, radiusIntroShown: false,
   };
-  const remote = { theme: "remote", packages: ["npm:remote"], lastChangelogVersion: "2" };
+  const remote = { theme: "remote", packages: ["npm:legacy-remote"], lastChangelogVersion: "2" };
   const result = mergeSettingsOnPull(JSON.stringify(local), JSON.stringify(remote), ignoreKeys);
-  assert.equal(result, JSON.stringify({ ...local, theme: "remote", packages: ["npm:remote", self] }, null, 2) + "\n");
+  assert.deepEqual(JSON.parse(result), { ...local, theme: "remote" });
 });
 
-test("pull keeps remote self entry without duplication across different source forms", () => {
-  const local = JSON.stringify({ packages: ["/work/pi-sync"] });
-  const remote = { packages: [{ source: "npm:@rogeecn/pi-sync@latest" }, "npm:example"] };
-  const result = mergeSettingsOnPull(local, JSON.stringify(remote), ignoreKeys);
-  assert.deepEqual(JSON.parse(result), remote);
-});
-
-test("pull handles missing packages, absent local settings, and custom self hints", () => {
-  const local = JSON.stringify({ packages: ["/work/renamed"] });
-  assert.equal(mergeSettingsOnPull(null, "{}", ignoreKeys), "{}\n");
-  assert.equal(mergeSettingsOnPull(local, "{}", ignoreKeys), "{}\n");
-  const hints = ["/work/renamed"];
-  const result = mergeSettingsOnPull(local, "{}", ignoreKeys, hints);
-  assert.deepEqual(JSON.parse(result), JSON.parse(local));
-  assert.equal(mergeSettingsOnPull(local, result, ignoreKeys, hints), result);
+test("pull omits remote packages when local settings are absent or have no packages", () => {
+  assert.equal(mergeSettingsOnPull(null, '{"theme":"dark","packages":["npm:legacy"]}', ignoreKeys), '{\n  "theme": "dark"\n}\n');
+  assert.equal(mergeSettingsOnPull('{"theme":"local"}', '{"theme":"dark","packages":["npm:legacy"]}', ignoreKeys), '{\n  "theme": "dark"\n}\n');
 });
 
 test("package source extraction trims, deduplicates, and sorts valid sources", () => {

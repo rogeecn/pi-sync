@@ -41,6 +41,7 @@ test("agent directory precedence and sync layout", () => {
     repoDir,
     repoAgentDir: path.join(repoDir, "agent"),
     repoManifestFile: path.join(repoDir, "sync-manifest.json"),
+    repoPackagesFile: path.join(repoDir, "packages.json"),
     backupsDir: path.join(syncDir, "backups"),
   });
 });
@@ -88,14 +89,21 @@ test("manifest defaults are independent and entries are canonical on disk and on
     version: 1,
     include: ["skills/", "./skills", "./agents/"],
     ignore: ["zzz/", "./cache/", "cache"],
+    ignorePackages: [" npm:z ", "npm:a", "npm:a", ""],
     settingsIgnoreKeys: ["z", " a ", "a", ""],
   };
-  const expected = { version: 1, include: ["agents", "skills"], ignore: ["cache", "zzz"], settingsIgnoreKeys: ["a", "z"] };
+  const expected = {
+    version: 1,
+    include: ["agents", "skills"],
+    ignore: ["cache", "zzz"],
+    ignorePackages: ["npm:a", "npm:z"],
+    settingsIgnoreKeys: ["a", "z"],
+  };
   writeManifest(repoManifestFile, manifest);
   assert.equal(readFileSync(repoManifestFile, "utf8"), JSON.stringify(expected, null, 2) + "\n");
   assert.deepEqual(readManifest(repoManifestFile), expected);
-  writeFileSync(repoManifestFile, JSON.stringify(manifest));
-  assert.deepEqual(readManifest(repoManifestFile), expected);
+  writeFileSync(repoManifestFile, JSON.stringify({ version: 1, include: manifest.include, ignore: manifest.ignore, settingsIgnoreKeys: manifest.settingsIgnoreKeys }));
+  assert.deepEqual(readManifest(repoManifestFile), { ...expected, ignorePackages: [] });
   assert.throws(() => writeManifest(repoManifestFile, { ...manifest, include: ["../escape"] }), /Unsafe/);
 });
 

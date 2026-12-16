@@ -1,5 +1,12 @@
 export type EntryKind = "file" | "dir";
 
+export type PackageSpec = string | ({ source: string } & Record<string, unknown>);
+
+export interface PackagesFile {
+  version: 1;
+  packages: PackageSpec[];
+}
+
 export interface SyncConfig {
   repoUrl: string;
   branch?: string;
@@ -10,6 +17,7 @@ export interface SyncManifest {
   version: 1;
   include: string[];
   ignore: string[];
+  ignorePackages: string[];
   settingsIgnoreKeys: string[];
 }
 

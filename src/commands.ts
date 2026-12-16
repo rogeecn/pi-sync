@@ -2,15 +2,20 @@ import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  applyScanDecisions, executePull, executePush, getSyncStatus, initRepo, preparePull, preparePush,
+  applyPackageScanDecisions, applyScanDecisions, executePull, executePush, getSyncStatus, initRepo, preparePull,
+  preparePush,
 } from "./engine.ts";
 import type { GitClient, PushPlan } from "./engine.ts";
 import { createGitClient, execCommand } from "./git.ts";
+import { readLocalPackages, readPackagesFile, scanLocalPackages } from "./packages.ts";
 import { getSyncPaths, resolveAgentDir } from "./paths.ts";
 import { scanAgentDir } from "./scanner.ts";
 import { readManifest } from "./store.ts";
 import type { ExecResult } from "./types.ts";
-import { formatStatusReport, pickPushSelection, pickScanDecisions, resolvePullPrompts } from "./ui.ts";
+import {
+  formatStatusReport, pickPackageScanDecisions, pickPullPackages, pickPushPackages, pickPushSelection,
+  pickScanDecisions, resolvePullPrompts,
+} from "./ui.ts";
 import type { SyncUIContext } from "./ui.ts";
 
 export interface SyncCommandContext extends SyncUIContext {
@@ -24,7 +29,10 @@ export interface SyncCommandDeps {
   exec?: (command: string, args: string[]) => Promise<ExecResult>;
   report?: (title: string, lines: string[]) => void;
   ui?: {
+    pickPackageScanDecisions?: typeof pickPackageScanDecisions;
     pickScanDecisions?: typeof pickScanDecisions;
+    pickPullPackages?: typeof pickPullPackages;
+    pickPushPackages?: typeof pickPushPackages;
     pickPushSelection?: typeof pickPushSelection;
     resolvePullPrompts?: typeof resolvePullPrompts;
   };
@@ -64,10 +72,10 @@ export function parseSyncArgs(rawArgs: string): ParsedSyncCommand {
 const usage = [
   "/sync  Open the sync menu",
   "/sync init [repoUrl] [--branch <branch>] [--force]  Bind a private Git repository",
-  "/sync scan  Choose which files to sync or ignore",
-  "/sync status  Check local and remote changes",
-  "/sync pull  Restore remote changes with local backups",
-  "/sync push [message]  Select and publish local changes",
+  "/sync scan  Choose which plugins and config files to sync or ignore",
+  "/sync status  Check local and remote plugin & config changes",
+  "/sync pull  Restore remote configs and install selected plugins",
+  "/sync push [message]  Select and publish local config & plugin changes",
   "/sync help  Show this help",
 ];
 
@@ -75,7 +83,15 @@ export function createSyncCommandHandler(deps: SyncCommandDeps = {}) {
   const git = deps.git ?? createGitClient();
   const exec = deps.exec ?? execCommand;
   const selfHints = deps.selfHints ?? [dirname(dirname(fileURLToPath(import.meta.url)))];
-  const ui = { pickScanDecisions, pickPushSelection, resolvePullPrompts, ...deps.ui };
+  const ui = {
+    pickPackageScanDecisions,
+    pickScanDecisions,
+    pickPullPackages,
+    pickPushPackages,
+    pickPushSelection,
+    resolvePullPrompts,
+    ...deps.ui,
+  };
 
   return async (args: string, ctx: SyncCommandContext): Promise<void> => {
     const agentDir = resolveAgentDir(deps.agentDir);
@@ -106,42 +122,95 @@ export function createSyncCommandHandler(deps: SyncCommandDeps = {}) {
 
     async function scan() {
       if (!await initialized()) throw new Error("Not initialized. Run /sync init first.");
-      const candidates = scanAgentDir(agentDir, readManifest(paths.repoManifestFile));
-      if (!candidates.length) {
-        ctx.ui.notify("No unmanaged files found.", "info");
-        return;
+      const manifest = readManifest(paths.repoManifestFile);
+      const remotePackages = existsSync(paths.repoPackagesFile)
+        ? readPackagesFile(paths.repoPackagesFile, selfHints).packages
+        : [];
+      const packageCandidates = scanLocalPackages(
+        readLocalPackages(agentDir),
+        remotePackages,
+        manifest.ignorePackages,
+        selfHints,
+      );
+      const fileCandidates = scanAgentDir(agentDir, manifest);
+      if (!packageCandidates.length && !fileCandidates.length) {
+        ctx.ui.notify("No unmanaged plugins or config files found.", "info");
+        return { includeFiles: 0, ignoreFiles: 0, includePackages: 0, ignorePackages: 0 };
       }
-      const decisions = await ui.pickScanDecisions(ctx, candidates);
-      if (!decisions) {
-        ctx.ui.notify("Scan cancelled.", "info");
-        return null;
+
+      let includePackages = 0;
+      let ignorePackages = 0;
+      if (packageCandidates.length) {
+        const pkgDecisions = await ui.pickPackageScanDecisions(ctx, packageCandidates);
+        if (!pkgDecisions) {
+          ctx.ui.notify("Scan cancelled.", "info");
+          return null;
+        }
+        applyPackageScanDecisions({ agentDir, selfHints, ...pkgDecisions });
+        includePackages = pkgDecisions.include.length;
+        ignorePackages = pkgDecisions.ignore.length;
       }
-      applyScanDecisions({ agentDir, ...decisions });
-      report("pi-sync scan", [`Included ${decisions.include.length} · Ignored ${decisions.ignore.length}`]);
-      return decisions;
+
+      let includeFiles = 0;
+      let ignoreFiles = 0;
+      if (fileCandidates.length) {
+        const fileDecisions = await ui.pickScanDecisions(ctx, fileCandidates);
+        if (!fileDecisions) {
+          ctx.ui.notify("Scan cancelled.", "info");
+          return null;
+        }
+        applyScanDecisions({ agentDir, ...fileDecisions });
+        includeFiles = fileDecisions.include.length;
+        ignoreFiles = fileDecisions.ignore.length;
+      }
+
+      const lines: string[] = [];
+      if (packageCandidates.length) lines.push(`Plugins  Included ${includePackages} · Ignored ${ignorePackages}`);
+      if (fileCandidates.length) lines.push(`Configs  Included ${includeFiles} · Ignored ${ignoreFiles}`);
+      report("pi-sync scan", lines);
+      return { includeFiles, ignoreFiles, includePackages, ignorePackages };
     }
 
     async function pull(isInitialRestore = false) {
       const plan = await preparePull(options);
-      // Initial restore also seeds the base hashes and installs already-listed packages.
-      if (!isInitialRestore && !plan.autoApply.length && !plan.promptRequired.length) {
-        const kept = plan.keptLocal.length ? ` Kept ${plan.keptLocal.length} local difference(s).` : "";
-        ctx.ui.notify(`Already up to date.${kept}`, "info");
+      const hasConfigWork = plan.autoApply.length > 0 || plan.promptRequired.length > 0;
+      const hasPackageWork = plan.packages.installable.length > 0;
+      if (!isInitialRestore && !hasConfigWork && !hasPackageWork) {
+        const notes: string[] = [];
+        if (plan.keptLocal.length) notes.push(`Kept ${plan.keptLocal.length} local config difference(s).`);
+        if (plan.packages.localOnly.length) notes.push(`Kept ${plan.packages.localOnly.length} local-only plugin(s).`);
+        ctx.ui.notify(`Already up to date.${notes.length ? " " + notes.join(" ") : ""}`, "info");
         return;
       }
+      // Step 1: Resolve config conflicts / remote deletions.
       const decisions = plan.promptRequired.length ? await ui.resolvePullPrompts(ctx, plan.promptRequired) : {};
       if (!decisions) {
         ctx.ui.notify("Pull cancelled.", "info");
         return;
       }
-      const result = executePull(plan, { ...options, decisions });
+      // Step 2: Separately pick which plugins from packages.json to install/update.
+      const selectedPackages = plan.packages.installable.length
+        ? await ui.pickPullPackages(ctx, plan.packages.installable)
+        : [];
+      if (!selectedPackages) {
+        ctx.ui.notify("Pull cancelled.", "info");
+        return;
+      }
+
+      const result = executePull(plan, { ...options, decisions, selectedPackages });
       const lines = [
-        `Applied ${result.applied.length} · Deleted ${result.deleted.length} · Skipped ${result.skipped.length} · Kept local ${result.keptLocal.length}`,
+        `Configs  Applied ${result.applied.length} · Deleted ${result.deleted.length} · Skipped ${result.skipped.length} · Kept local ${result.keptLocal.length}`,
       ];
+      if (
+        plan.packages.installable.length || result.packagesKeptLocal.length || plan.packages.alreadyInstalled.length
+      ) {
+        lines.push(
+          `Plugins  Added ${result.packagesAdded.length} · Updated ${result.packagesUpdated.length} · Skipped ${result.packagesSkipped.length} · Kept local ${result.packagesKeptLocal.length}`,
+        );
+      }
       if (result.backupDir) lines.push(`Backup  ${result.backupDir}`);
       report("pi-sync pull", lines);
-      const shouldUpdate = result.packagesChanged || (isInitialRestore && result.packagesAfter.length > 0);
-      const reconciled = shouldUpdate && await reconcilePackages();
+      const reconciled = result.packagesChanged && await reconcilePackages();
       if (result.applied.length || result.deleted.length || reconciled) {
         ctx.ui.notify("Reloading Pi...", "info");
         await ctx.reload();
@@ -159,29 +228,44 @@ export function createSyncCommandHandler(deps: SyncCommandDeps = {}) {
       let plan = await preparePush(options);
       if (blocked(plan)) return;
       if (plan.unmanagedRecommended.length && await ctx.ui.confirm(
-        "Review new files", `Review ${plan.unmanagedRecommended.length} new recommended file(s) before pushing?`,
+        "Review new config files", `Review ${plan.unmanagedRecommended.length} new recommended config file(s) before pushing?`,
       )) {
         if (await scan() === null) return;
         plan = await preparePush(options);
         if (blocked(plan)) return;
       }
-      if (!plan.candidates.length && !plan.manifestDirty && !plan.ahead) {
+      if (!plan.candidates.length && !plan.packages.candidates.length && !plan.manifestDirty && !plan.ahead) {
         ctx.ui.notify("Nothing to push.", "info");
         return;
       }
+      // Step 1: Pick config file changes.
       const selectedPaths = plan.candidates.length ? await ui.pickPushSelection(ctx, plan.candidates) : [];
       if (!selectedPaths) {
         ctx.ui.notify("Push cancelled.", "info");
         return;
       }
-      if (!selectedPaths.length && !plan.manifestDirty && !plan.ahead) {
+      // Step 2: Separately pick plugin list changes (packages.json).
+      const selectedPackages = plan.packages.candidates.length
+        ? await ui.pickPushPackages(ctx, plan.packages.candidates)
+        : [];
+      if (!selectedPackages) {
+        ctx.ui.notify("Push cancelled.", "info");
+        return;
+      }
+      if (!selectedPaths.length && !selectedPackages.length && !plan.manifestDirty && !plan.ahead) {
         ctx.ui.notify("No changes selected to push.", "info");
         return;
       }
-      const result = await executePush(plan, { ...options, selectedPaths, message });
-      report("pi-sync push", [
-        `Pushed ${result.pushedPaths.length} · Deleted ${result.deletedPaths.length} · Skipped ${result.skippedPaths.length}`,
-      ]);
+      const result = await executePush(plan, { ...options, selectedPaths, selectedPackages, message });
+      const lines = [
+        `Configs  Pushed ${result.pushedPaths.length} · Deleted ${result.deletedPaths.length} · Skipped ${result.skippedPaths.length}`,
+      ];
+      if (plan.packages.candidates.length) {
+        lines.push(
+          `Plugins  Added ${result.packagesAdded.length} · Updated ${result.packagesUpdated.length} · Removed ${result.packagesRemoved.length} · Skipped ${result.packagesSkipped.length}`,
+        );
+      }
+      report("pi-sync push", lines);
     }
 
     async function init(command: Extract<ParsedSyncCommand, { action: "init" }>) {
@@ -195,21 +279,30 @@ export function createSyncCommandHandler(deps: SyncCommandDeps = {}) {
         if (!force) return;
       }
       const result = await initRepo({ ...options, repoUrl, branch: command.branch, force });
-      if (result.hasRemoteManifest) return pull(true);
-      const decisions = await scan();
-      if (!decisions?.include.length || !await ctx.ui.confirm("Initial Push", `Push ${decisions.include.length} selected entries to the private repository?`)) return;
+      if (result.hasRemoteManifest || result.hasRemotePackages) return pull(true);
+      const scanned = await scan();
+      const total = (scanned?.includeFiles ?? 0) + (scanned?.includePackages ?? 0);
+      if (!scanned || !total) return;
+      const summary = [
+        scanned.includePackages ? `${scanned.includePackages} plugin(s)` : "",
+        scanned.includeFiles ? `${scanned.includeFiles} config(s)` : "",
+      ].filter(Boolean).join(" and ");
+      if (!await ctx.ui.confirm("Initial Push", `Push ${summary} to the private repository?`)) return;
       const plan = await preparePush(options);
       if (blocked(plan)) return;
-      const sent = await executePush(plan, { ...options, message: "sync: initial backup" });
-      report("pi-sync push", [`Pushed ${sent.pushedPaths.length} · Initial backup`]);
+      // Scan already wrote included plugins into packages.json; pass selectedPackages: [] so undecided ones are not auto-added.
+      const sent = await executePush(plan, { ...options, selectedPackages: [], message: "sync: initial backup" });
+      report("pi-sync push", [
+        `Initial backup · Plugins ${scanned.includePackages} · Configs ${sent.pushedPaths.length}`,
+      ]);
     }
 
     try {
       let command = parseSyncArgs(args);
       if (command.action === "menu") {
         const choices = await initialized() ? [
-          "status - Check sync status", "pull - Pull remote configs", "push - Push local configs",
-          "scan - Scan & manage files", "init - Re-bind repository",
+          "status - Check sync status", "pull - Pull remote configs & plugins", "push - Push local configs & plugins",
+          "scan - Scan & manage plugins & files", "init - Re-bind repository",
         ] : ["init - Initialize sync", "help - Show usage"];
         const answer = await ctx.ui.select("pi-sync", choices);
         if (!answer) return;

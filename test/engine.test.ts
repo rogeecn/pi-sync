@@ -8,11 +8,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import {
-  applyScanDecisions, diffEntries, executePull, executePush, getSyncStatus, initRepo, preparePull, preparePush,
+  applyPackageScanDecisions, applyScanDecisions, diffEntries, executePull, executePush, getSyncStatus, initRepo,
+  preparePull, preparePush,
 } from "../src/engine.ts";
 import { createGitClient } from "../src/git.ts";
 import { getSyncPaths } from "../src/paths.ts";
-import { readConfig, readManifest, readState } from "../src/store.ts";
+import { readConfig, readManifest, readState, writeState } from "../src/store.ts";
+import { hashEntry } from "../src/fs-sync.ts";
 
 const fusion = "pi-fusion.json";
 const acp = "local-acp.json";
@@ -99,26 +101,37 @@ test("bootstrap and restore a new machine with settings preservation and a deref
   assert.deepEqual(sent.pushedPaths, manifest.include);
   assert.ok(sent.committed && sent.pushed);
   assert.equal(git(repoUrl, "log", "-1", "--format=%s"), "initial sync");
-  assert.deepEqual(JSON.parse(git(repoUrl, "show", `main:agent/${settings}`)), { theme: "dark", packages: ["npm:other"] });
+  // settings.json in repo has packages stripped; packages live in dedicated packages.json.
+  assert.deepEqual(JSON.parse(git(repoUrl, "show", `main:agent/${settings}`)), { theme: "dark" });
+  assert.deepEqual(JSON.parse(git(repoUrl, "show", "main:packages.json")), { version: 1, packages: ["npm:other"] });
 
   const self = { source: "npm:@rogeecn/pi-sync", extensions: ["./src/index.ts"] };
-  const original = { packages: [self], lastChangelogVersion: "B" };
+  const original = { packages: [self, "npm:machine-b-only"], lastChangelogVersion: "B" };
   write(machineB, settings, original);
   const restore = await initRepo({ agentDir: machineB, repoUrl });
   assert.equal(restore.hasRemoteManifest, true);
+  assert.equal(restore.hasRemotePackages, true);
   assert.deepEqual(restore.manifest, manifest);
   const plan = await preparePull({ agentDir: machineB });
   assert.deepEqual(plan.promptRequired.map((entry) => entry.status), ["conflict"]);
   assert.deepEqual(plan.autoApply.map((entry) => entry.path), [fusion, skill]);
+  assert.deepEqual(plan.packages.installable.map((item) => item.source), ["npm:other"]);
   const result = executePull(plan, { agentDir: machineB, decisions: { [settings]: "overwrite" } });
   assert.ok(result.backupDir);
   assert.deepEqual(read(result.backupDir, settings), original);
   assert.deepEqual(read(machineB, fusion), { enabled: true });
   assert.ok(lstatSync(join(machineB, skill)).isDirectory());
   assert.equal(readFileSync(join(machineB, skill, "SKILL.md"), "utf8"), "demo skill");
-  assert.deepEqual(read(machineB, settings), { theme: "dark", packages: ["npm:other", self], lastChangelogVersion: "B" });
-  assert.deepEqual(result.packagesBefore, [self.source]);
-  assert.deepEqual(result.packagesAfter, [self.source, "npm:other"]);
+  // Incremental merge: local self + local-only plugin preserved, remote npm:other added!
+  assert.deepEqual(read(machineB, settings), {
+    theme: "dark",
+    packages: [self, "npm:machine-b-only", "npm:other"],
+    lastChangelogVersion: "B",
+  });
+  assert.deepEqual(result.packagesBefore, [self.source, "npm:machine-b-only"]);
+  assert.deepEqual(result.packagesAfter, [self.source, "npm:machine-b-only", "npm:other"]);
+  assert.deepEqual(result.packagesAdded, ["npm:other"]);
+  assert.deepEqual(result.packagesKeptLocal, [self.source, "npm:machine-b-only"]);
   assert.ok(result.packagesChanged && result.settingsUpdated);
   const paths = getSyncPaths(machineB);
   const state = readState(paths.stateFile);
@@ -372,7 +385,17 @@ test("retrying a committed push refreshes matching bases and preserves skipped l
   assert.equal(plan.ahead, 1);
   assert.deepEqual(plan.candidates.map((entry) => entry.path), [acp]);
   const result = await executePush(plan, { agentDir, selectedPaths: [] });
-  assert.deepEqual(result, { committed: false, pushed: true, pushedPaths: [], deletedPaths: [], skippedPaths: [acp] });
+  assert.deepEqual(result, {
+    committed: false,
+    pushed: true,
+    pushedPaths: [],
+    deletedPaths: [],
+    skippedPaths: [acp],
+    packagesAdded: [],
+    packagesUpdated: [],
+    packagesRemoved: [],
+    packagesSkipped: [],
+  });
   assert.equal(git(repoUrl, "rev-parse", "main"), commit);
   const state = readState(paths.stateFile);
   assert.notEqual(state.files[fusion].hash, before.files[fusion].hash);
@@ -399,4 +422,131 @@ test("failed push leaves state untouched", async (t) => {
   const git = { ...createGitClient(), async commitAndPush(): Promise<never> { throw new Error("push failed"); } };
   await assert.rejects(executePush(plan, { agentDir, git }), /push failed/);
   assert.deepEqual(readState(paths.stateFile), before);
+});
+
+test("excludes jsonl session logs in synced plugin dirs, preserves local logs on pull, and cleans legacy repo logs", async (t) => {
+  const { machineA, machineB, repoUrl } = setup(t);
+  await initRepo({ agentDir: machineA, repoUrl });
+  mkdirSync(join(machineA, "context-prune"), { recursive: true });
+  writeFileSync(join(machineA, "context-prune/settings.json"), '{"mode":"auto"}\n');
+  writeFileSync(join(machineA, "context-prune/usage.jsonl"), '{"machine":"A"}\n');
+  applyScanDecisions({ agentDir: machineA, include: ["context-prune"] });
+  await push(machineA);
+
+  // Verify usage.jsonl never entered git and local session writes do not create diffs.
+  assert.equal(git(repoUrl, "ls-tree", "-r", "--name-only", "main", "agent/context-prune"), "agent/context-prune/settings.json");
+  writeFileSync(join(machineA, "context-prune/usage.jsonl"), '{"machine":"A","count":2}\n');
+  assert.deepEqual((await preparePush({ agentDir: machineA })).candidates, []);
+
+  // Machine B pulls config updates without losing its own local usage.jsonl.
+  await initRepo({ agentDir: machineB, repoUrl });
+  mkdirSync(join(machineB, "context-prune"), { recursive: true });
+  writeFileSync(join(machineB, "context-prune/settings.json"), '{"mode":"manual"}\n');
+  writeFileSync(join(machineB, "context-prune/usage.jsonl"), '{"machine":"B"}\n');
+  const pullPlan = await preparePull({ agentDir: machineB });
+  executePull(pullPlan, { agentDir: machineB, decisions: { "context-prune": "overwrite" } });
+  assert.equal(readFileSync(join(machineB, "context-prune/settings.json"), "utf8"), '{"mode":"auto"}\n');
+  assert.equal(readFileSync(join(machineB, "context-prune/usage.jsonl"), "utf8"), '{"machine":"B"}\n');
+
+  // Simulate upgrading from a legacy v0.1.0 repo+state where usage.jsonl was previously synced.
+  const pathsA = getSyncPaths(machineA);
+  writeFileSync(join(pathsA.repoAgentDir, "context-prune/usage.jsonl"), '{"leaked":true}\n');
+  git(pathsA.repoDir, "add", "-A");
+  git(pathsA.repoDir, "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "legacy leak");
+  git(pathsA.repoDir, "push", "origin", "main");
+  const legacyState = readState(pathsA.stateFile);
+  const legacyHash = hashEntry(pathsA.repoAgentDir, "context-prune", { includeRuntime: true });
+  assert.ok(legacyHash);
+  legacyState.files["context-prune"] = { ...legacyHash, updatedAt: new Date().toISOString() };
+  writeState(pathsA.stateFile, legacyState);
+  const dirtyPlan = await preparePush({ agentDir: machineA });
+  assert.deepEqual(dirtyPlan.candidates.map((c) => [c.path, c.status]), [["context-prune", "local_modified"]]);
+  await executePush(dirtyPlan, { agentDir: machineA, message: "strip session logs" });
+  assert.equal(git(repoUrl, "ls-tree", "-r", "--name-only", "main", "agent/context-prune"), "agent/context-prune/settings.json");
+});
+
+test("separate plugin sync supports per-plugin selection, incremental merge, and legacy repo migration", async (t) => {
+  const { machineA, machineB, repoUrl } = setup(t);
+  await initRepo({ agentDir: machineA, repoUrl });
+  write(machineA, settings, {
+    theme: "dark",
+    packages: ["npm:pi-core", "npm:pi-optional", "/local/dev-plugin"],
+  });
+  // Select only pi-core & pi-optional for packages.json, ignore local path; do NOT include settings.json in config manifest.
+  applyPackageScanDecisions({
+    agentDir: machineA,
+    include: ["npm:pi-core", "npm:pi-optional"],
+    ignore: ["/local/dev-plugin"],
+  });
+  const pushPlanA = await preparePush({ agentDir: machineA });
+  assert.equal(pushPlanA.manifestDirty, true);
+  assert.deepEqual(pushPlanA.packages.candidates, []);
+  await executePush(pushPlanA, { agentDir: machineA, selectedPackages: [], message: "plugins only" });
+  assert.deepEqual(JSON.parse(git(repoUrl, "show", "main:packages.json")), {
+    version: 1,
+    packages: ["npm:pi-core", "npm:pi-optional"],
+  });
+
+  // Machine B restores: already has npm:b-only, chooses ONLY npm:pi-core (skips npm:pi-optional).
+  write(machineB, settings, { theme: "light", packages: ["npm:b-only"] });
+  const initB = await initRepo({ agentDir: machineB, repoUrl });
+  assert.equal(initB.hasRemotePackages, true);
+  const pullPlanB = await preparePull({ agentDir: machineB });
+  assert.deepEqual(pullPlanB.packages.installable.map((item) => item.source), ["npm:pi-core", "npm:pi-optional"]);
+  const pullResB = executePull(pullPlanB, { agentDir: machineB, selectedPackages: ["npm:pi-core"] });
+  assert.deepEqual(pullResB.packagesAdded, ["npm:pi-core"]);
+  assert.deepEqual(pullResB.packagesSkipped, ["npm:pi-optional"]);
+  assert.deepEqual(pullResB.packagesKeptLocal, ["npm:b-only"]);
+  assert.deepEqual(read(machineB, settings), { theme: "light", packages: ["npm:b-only", "npm:pi-core"] });
+
+  // Machine B pushes npm:b-only without removing npm:pi-optional from remote (remote_only defaults unchecked).
+  const pushPlanB = await preparePush({ agentDir: machineB });
+  assert.deepEqual(
+    pushPlanB.packages.candidates.map((item) => [item.source, item.status]),
+    [["npm:b-only", "local_added"], ["npm:pi-optional", "remote_only"]],
+  );
+  const pushResB = await executePush(pushPlanB, { agentDir: machineB });
+  assert.deepEqual(pushResB.packagesAdded, ["npm:b-only"]);
+  assert.deepEqual(pushResB.packagesRemoved, []);
+  assert.deepEqual(pushResB.packagesSkipped, ["npm:pi-optional"]);
+  assert.deepEqual(JSON.parse(git(repoUrl, "show", "main:packages.json")), {
+    version: 1,
+    packages: ["npm:b-only", "npm:pi-core", "npm:pi-optional"],
+  });
+});
+
+test("push removes legacy leaked log/bak files from repo and moves them to manifest.ignore", async (t) => {
+  const { machineA, repoUrl } = setup(t);
+  await initRepo({ agentDir: machineA, repoUrl });
+  const pathsA = getSyncPaths(machineA);
+  writeFileSync(join(machineA, "run-history.jsonl"), '{"cmd":"a"}\n');
+  writeFileSync(join(machineA, "debug.log"), "line1\n");
+  mkdirSync(pathsA.repoAgentDir, { recursive: true });
+  writeFileSync(join(pathsA.repoAgentDir, "run-history.jsonl"), '{"cmd":"a"}\n');
+  writeFileSync(join(pathsA.repoAgentDir, "debug.log"), "line1\n");
+  applyScanDecisions({ agentDir: machineA, include: ["run-history.jsonl", "debug.log"] });
+  git(pathsA.repoDir, "add", "-A");
+  git(pathsA.repoDir, "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "legacy leak");
+  git(pathsA.repoDir, "push", "origin", "main");
+  const legacyState = readState(pathsA.stateFile);
+  for (const leaked of ["run-history.jsonl", "debug.log"]) {
+    const h = hashEntry(pathsA.repoAgentDir, leaked, { includeRuntime: true });
+    assert.ok(h);
+    legacyState.files[leaked] = { ...h, updatedAt: new Date().toISOString() };
+  }
+  writeState(pathsA.stateFile, legacyState);
+
+  const plan = await preparePush({ agentDir: machineA });
+  assert.deepEqual(plan.candidates.map((c) => [c.path, c.status]), [
+    ["debug.log", "local_deleted"],
+    ["run-history.jsonl", "local_deleted"],
+  ]);
+  await executePush(plan, { agentDir: machineA, message: "clean leaked logs" });
+  assert.equal(git(repoUrl, "ls-tree", "-r", "--name-only", "main", "agent"), "");
+  const updatedManifest = readManifest(pathsA.repoManifestFile);
+  assert.deepEqual(updatedManifest.include, []);
+  assert.deepEqual(updatedManifest.ignore, ["debug.log", "run-history.jsonl"]);
+  // Local files on disk remain completely untouched!
+  assert.ok(existsSync(join(machineA, "run-history.jsonl")));
+  assert.ok(existsSync(join(machineA, "debug.log")));
 });

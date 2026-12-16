@@ -1,5 +1,7 @@
 import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
+import { isRuntimeFileName, isTopLevelIgnoredDir, isTopLevelIgnoredFile } from "./filters.ts";
+import { isRuntimeOnlyDirectory } from "./fs-sync.ts";
 import { normalizeEntryPath } from "./paths.ts";
 import type { EntryKind, SyncManifest } from "./types.ts";
 
@@ -16,14 +18,6 @@ export interface ScanCandidate {
 const containers = new Map([
   ["extensions", "Local extension"], ["skills", "Skill"], ["prompts", "Prompt"], ["themes", "Theme"],
 ]);
-const ignoredDirs = new Set([
-  "sessions", "npm", "install", "bin", "tmp", "cache", "logs", "node_modules", ".codegraph", ".git",
-]);
-const ignoredFiles = new Set([
-  "trust.json", "mcp-project-approvals.json", "models-store.json", "crashes.json", ".DS_Store",
-  "package.json", "package-lock.json",
-]);
-const ignoredSuffix = /(?:\.(?:log|bak|tmp|lock|pid)|-cache\.json|\.(?:sqlite|db)(?:-.*)?)$/;
 const coreFiles = new Set(["settings.json", "mcp.json", "keybindings.json", "models.json", "AGENTS.md", "SYSTEM.md"]);
 
 export function isManagedPath(relPath: string, manifest: SyncManifest): "included" | "ignored" | "unmanaged" {
@@ -34,10 +28,15 @@ export function isManagedPath(relPath: string, manifest: SyncManifest): "include
   return "unmanaged";
 }
 
-function classify(name: string, kind: EntryKind, container?: string): Pick<ScanCandidate, "category" | "reason"> {
-  if (kind === "dir" && ignoredDirs.has(name)) return { category: "default_ignore", reason: "Runtime directory" };
-  if (kind === "file" && (ignoredFiles.has(name) || ignoredSuffix.test(name))) {
-    return { category: "default_ignore", reason: "Local state or generated file" };
+function classify(
+  name: string, kind: EntryKind, fullPath: string, container?: string,
+): Pick<ScanCandidate, "category" | "reason"> {
+  if (kind === "dir" && isTopLevelIgnoredDir(name)) return { category: "default_ignore", reason: "Runtime directory" };
+  if (kind === "file" && (container ? isRuntimeFileName(name) : isTopLevelIgnoredFile(name))) {
+    return { category: "default_ignore", reason: "Local state or session file" };
+  }
+  if (!container && kind === "dir" && isRuntimeOnlyDirectory(fullPath)) {
+    return { category: "default_ignore", reason: "Session or runtime data only" };
   }
   let reason = container ? containers.get(container) : undefined;
   if (!reason && kind === "file") {
@@ -57,9 +56,10 @@ export function scanAgentDir(agentDir: string, manifest: SyncManifest): ScanCand
       const relPath = container ? `${container}/${entry.name}` : entry.name;
       if (isManagedPath(relPath, manifest) !== "unmanaged") continue;
       const isSymlink = entry.isSymbolicLink();
+      const fullPath = path.join(dir, entry.name);
       let stat;
       try {
-        stat = isSymlink ? statSync(path.join(dir, entry.name), { throwIfNoEntry: false }) : entry;
+        stat = isSymlink ? statSync(fullPath, { throwIfNoEntry: false }) : entry;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === "ELOOP" || code === "ENOTDIR") continue;
@@ -71,7 +71,7 @@ export function scanAgentDir(agentDir: string, manifest: SyncManifest): ScanCand
         scan(entry.name);
         continue;
       }
-      candidates.push({ path: relPath, kind, isSymlink, ...classify(entry.name, kind, container) });
+      candidates.push({ path: relPath, kind, isSymlink, ...classify(entry.name, kind, fullPath, container) });
     }
   }
 

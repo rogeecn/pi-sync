@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { copyEntryFromRepo, copyEntryToRepo, hashEntry, isEntrySymlink, removeEntry } from "../src/fs-sync.ts";
+import {
+  copyEntryFromRepo, copyEntryToRepo, hashEntry, isEntrySymlink, isRuntimeOnlyDirectory, removeEntry,
+} from "../src/fs-sync.ts";
 import { getSyncPaths } from "../src/paths.ts";
 import { DEFAULT_SETTINGS_IGNORE_KEYS } from "../src/store.ts";
 
@@ -107,19 +109,19 @@ test("re-copy removes stale children and replaces leaf links without touching th
   removeEntry(agent, "missing");
 });
 
-test("settings hash and push filter noise, pull restores local keys and hinted self entry through a symlink", (t) => {
+test("settings hash and push strip packages and noise, pull preserves local packages and keys through a symlink", (t) => {
   const { root, agent, repo } = setup(t);
   const options = { settingsIgnoreKeys: DEFAULT_SETTINGS_IGNORE_KEYS, selfHints: ["/work/custom"] };
-  const local = { theme: "dark", packages: ["/work/custom"], radiusIntroShown: false };
+  const local = { theme: "dark", packages: ["/work/custom", "npm:local-only"], radiusIntroShown: false };
   const target = join(root, "original.json");
   writeFileSync(target, JSON.stringify(local));
   symlinkSync(target, join(agent, "settings.json"));
-  const expected = JSON.stringify({ theme: "dark", packages: local.packages }, null, 2) + "\n";
+  const expected = JSON.stringify({ theme: "dark" }, null, 2) + "\n";
   const hash = createHash("sha256").update("file\0" + expected).digest("hex");
   assert.deepEqual(hashEntry(agent, "settings.json", options), { kind: "file", hash });
   copyEntryToRepo(agent, repo, "./settings.json", options);
   assert.equal(readFileSync(join(repo, "settings.json"), "utf8"), expected);
-  writeFileSync(join(repo, "settings.json"), '{"theme":"light"}');
+  writeFileSync(join(repo, "settings.json"), '{"theme":"light","packages":["npm:ignored-legacy"]}');
   copyEntryFromRepo(repo, agent, "settings.json", options);
   assert.equal(isEntrySymlink(agent, "settings.json"), false);
   assert.deepEqual(JSON.parse(readFileSync(join(agent, "settings.json"), "utf8")), { ...local, theme: "light" });
@@ -151,4 +153,52 @@ test("unsafe paths are rejected before removing or overwriting data", (t) => {
     assert.throws(() => removeEntry(agent, name));
   }
   assert.equal(readFileSync(join(root, "secret"), "utf8"), "keep");
+});
+
+test("directory sync skips session and runtime files on push and preserves local runtime files on pull", (t) => {
+  const { agent, repo } = setup(t);
+  mkdirSync(join(agent, "context-prune/sidekick"), { recursive: true });
+  mkdirSync(join(agent, "context-prune/cache"), { recursive: true });
+  writeFileSync(join(agent, "context-prune/settings.json"), '{"enabled":true}\n');
+  writeFileSync(join(agent, "context-prune/usage.jsonl"), '{"tokens":10}\n');
+  writeFileSync(join(agent, "context-prune/settings.json.bak"), "backup");
+  writeFileSync(join(agent, "context-prune/sidekick/01.jsonl"), '{"role":"user"}\n');
+  writeFileSync(join(agent, "context-prune/cache/index.json"), "{}");
+
+  const baseline = hashEntry(agent, "context-prune");
+  writeFileSync(join(agent, "context-prune/usage.jsonl"), '{"tokens":999}\n');
+  assert.deepEqual(hashEntry(agent, "context-prune"), baseline);
+  assert.notDeepEqual(hashEntry(agent, "context-prune", { includeRuntime: true }), baseline);
+
+  copyEntryToRepo(agent, repo, "context-prune");
+  assert.deepEqual(readdirSync(join(repo, "context-prune")), ["settings.json"]);
+  assert.deepEqual(hashEntry(repo, "context-prune", { includeRuntime: true }), baseline);
+
+  // Pull updated config into an existing local directory without deleting local runtime/session files.
+  writeFileSync(join(repo, "context-prune/settings.json"), '{"enabled":false}\n');
+  writeFileSync(join(agent, "context-prune/stale.json"), "remove me");
+  copyEntryFromRepo(repo, agent, "context-prune");
+  assert.equal(readFileSync(join(agent, "context-prune/settings.json"), "utf8"), '{"enabled":false}\n');
+  assert.equal(existsSync(join(agent, "context-prune/stale.json")), false);
+  assert.equal(readFileSync(join(agent, "context-prune/usage.jsonl"), "utf8"), '{"tokens":999}\n');
+  assert.equal(readFileSync(join(agent, "context-prune/sidekick/01.jsonl"), "utf8"), '{"role":"user"}\n');
+  assert.equal(readFileSync(join(agent, "context-prune/cache/index.json"), "utf8"), "{}");
+
+  mkdirSync(join(agent, "pi-fusion/sidekick"), { recursive: true });
+  writeFileSync(join(agent, "pi-fusion/sidekick/session.jsonl"), '{"event":"start"}\n');
+  mkdirSync(join(agent, "empty-dir"));
+  assert.equal(isRuntimeOnlyDirectory(join(agent, "pi-fusion")), true);
+  assert.equal(isRuntimeOnlyDirectory(join(agent, "context-prune")), false);
+  assert.equal(isRuntimeOnlyDirectory(join(agent, "empty-dir")), false);
+
+  // Top-level logs, backups, jsonl, and runtime-only dirs are never hashed or copied to repo.
+  for (const blocked of ["debug.log", "app.log.1", "config.bak", "config.bak.old", "config.backup", "edit.swp", "settings.json~", "run-history.jsonl"]) {
+    writeFileSync(join(agent, blocked), "runtime");
+    assert.equal(hashEntry(agent, blocked), null, blocked);
+    assert.ok(hashEntry(agent, blocked, { includeRuntime: true }), blocked);
+    assert.throws(() => copyEntryToRepo(agent, repo, blocked), /Refusing to sync/, blocked);
+  }
+  assert.equal(hashEntry(agent, "pi-fusion"), null);
+  assert.ok(hashEntry(agent, "pi-fusion", { includeRuntime: true }));
+  assert.throws(() => copyEntryToRepo(agent, repo, "pi-fusion"), /Refusing to sync/);
 });

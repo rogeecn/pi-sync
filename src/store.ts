@@ -38,20 +38,27 @@ export function writeState(filePath: string, state: SyncState): void {
 }
 
 export function createDefaultManifest(): SyncManifest {
-  return { version: 1, include: [], ignore: [], settingsIgnoreKeys: [...DEFAULT_SETTINGS_IGNORE_KEYS].sort() };
+  return {
+    version: 1,
+    include: [],
+    ignore: [],
+    ignorePackages: [],
+    settingsIgnoreKeys: [...DEFAULT_SETTINGS_IGNORE_KEYS].sort(),
+  };
 }
 
 function sortedUnique(values: string[]): string[] {
   return [...new Set(values)].sort();
 }
 
-function normalizeManifest(manifest: SyncManifest): SyncManifest {
+function normalizeManifest(manifest: Partial<SyncManifest> & { version: number }): SyncManifest {
   if (manifest.version !== 1) throw new Error(`Unsupported sync manifest version: ${manifest.version}`);
   return {
     version: 1,
-    include: sortedUnique(manifest.include.map(normalizeEntryPath)),
-    ignore: sortedUnique(manifest.ignore.map(normalizeEntryPath)),
-    settingsIgnoreKeys: sortedUnique(manifest.settingsIgnoreKeys.map((key) => key.trim()).filter(Boolean)),
+    include: sortedUnique((manifest.include ?? []).map(normalizeEntryPath)),
+    ignore: sortedUnique((manifest.ignore ?? []).map(normalizeEntryPath)),
+    ignorePackages: sortedUnique((manifest.ignorePackages ?? []).map((item) => item.trim()).filter(Boolean)),
+    settingsIgnoreKeys: sortedUnique((manifest.settingsIgnoreKeys ?? []).map((key) => key.trim()).filter(Boolean)),
   };
 }
 

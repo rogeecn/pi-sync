@@ -16,6 +16,7 @@ export function getSyncPaths(agentDir: string) {
     repoDir,
     repoAgentDir: path.join(repoDir, "agent"),
     repoManifestFile: path.join(repoDir, "sync-manifest.json"),
+    repoPackagesFile: path.join(repoDir, "packages.json"),
     backupsDir: path.join(syncDir, "backups"),
   };
 }

@@ -13,7 +13,10 @@ import register from "../src/index.ts";
 import { getSyncPaths } from "../src/paths.ts";
 import type { ScanCandidate } from "../src/scanner.ts";
 import { createDefaultManifest, readManifest, readState } from "../src/store.ts";
-import { formatStatusReport, pickPushSelection, pickScanDecisions, resolvePullPrompts } from "../src/ui.ts";
+import {
+  formatStatusReport, pickPackageScanDecisions, pickPullPackages, pickPushPackages, pickPushSelection,
+  pickScanDecisions, resolvePullPrompts,
+} from "../src/ui.ts";
 
 const fusion = "pi-fusion.json";
 const local = "local-acp.json";
@@ -98,14 +101,27 @@ test("parses commands, quoted paths, branch and force flags in either order, and
   assert.deepEqual(parseSyncArgs("other args"), { action: "unknown", token: "other" });
 });
 
-test("status separates changes, reports mirror state and previews recommended files", () => {
+test("status separates plugins and config changes, reports mirror state and previews recommended files", () => {
   const lines = formatStatusReport({
     config: { repoUrl: "private.git", createdAt: "now" }, branch: "sync", ahead: 2, behind: 3, hasRemoteBranch: true,
     manifestDirty: true, manifest: createDefaultManifest(), unmanaged: [candidate("ignored.log", true), candidate("new.json")],
     entries: [entry(fusion, "conflict"), entry(settings, "remote_modified"), entry(local, "local_deleted"), entry("ok", "unchanged")],
+    packagePull: {
+      hasPackagesFile: true,
+      fromLegacySettings: false,
+      installable: [{ identity: "npm:pi-new", source: "npm:pi-new", remoteSpec: "npm:pi-new", localSpec: null, status: "remote_added" }],
+      alreadyInstalled: ["npm:pi-same"],
+      localOnly: ["npm:pi-local"],
+    },
+    packagePush: {
+      hasPackagesFile: true,
+      candidates: [{ identity: "npm:pi-local", source: "npm:pi-local", localSpec: "npm:pi-local", remoteSpec: null, status: "local_added", isLocalPath: false }],
+      unchanged: ["npm:pi-same"],
+    },
+    unmanagedPackages: [],
   }).join("\n");
-  for (const text of ["private.git", "sync", "2 ahead", "3 behind", "/sync pull", "Conflicts (1)", fusion,
-    "Remote changes (1)", settings, "Local changes (1)", local, "Unchanged (1)", "manifest", "new.json", "/sync scan"]) {
+  for (const text of ["private.git", "sync", "2 ahead", "3 behind", "/sync pull", "Plugins (packages.json)", "npm:pi-new", "npm:pi-local",
+    "Conflicts (1)", fusion, "Remote changes (1)", settings, "Local changes (1)", local, "Unchanged (1)", "manifest", "new.json", "/sync scan"]) {
     assert.ok(lines.includes(text), text);
   }
   assert.ok(!lines.includes("ignored.log"));
@@ -115,23 +131,54 @@ test("scan TUI cycles choices, honors shortcuts, scrolls and truncates every lin
   const candidates = Array.from({ length: 18 }, (_, i) => candidate(`file-${i}`, i === 1));
   candidates[0].isSymlink = true;
   const keys = [" ", " ", " ", "j", "i", "k", "x", "\x1b[B", "u", ...Array(16).fill("j"), "\r"];
-  const { ctx, frames } = keyboard(keys, "Select files to sync");
+  const { ctx, frames } = keyboard(keys, "Select config files to sync (sync-manifest.json)");
   const result = await pickScanDecisions(ctx, candidates);
   assert.match(frames[0], /\[\+\] file-0.*Plugin config.*symlink -> copy/);
   assert.match(frames[0], /\[-\] file-1 /);
   assert.match(frames[2], /\[ \] file-0/);
   assert.match(frames.at(-1)!, /18\/18/);
   assert.deepEqual(result, { include: candidates.slice(2).map((item) => item.path), ignore: ["file-0"] });
-  assert.equal(await pickScanDecisions(keyboard(["\x1b"], "Select files to sync").ctx, candidates), null);
+  assert.equal(await pickScanDecisions(keyboard(["\x1b"], "Select config files to sync (sync-manifest.json)").ctx, candidates), null);
 });
 
 test("push TUI protects conflicts from bulk toggles and allows explicit selection", async () => {
   const candidates = [entry(fusion, "local_added"), entry(local, "local_deleted"), entry(settings, "conflict")];
-  const { ctx, frames } = keyboard(["a", "a", "j", " ", "j", " ", "\r"], "Select changes to push");
+  const { ctx, frames } = keyboard(["a", "a", "j", " ", "j", " ", "\r"], "Select config changes to push");
   assert.deepEqual(await pickPushSelection(ctx, candidates), [fusion, settings]);
   assert.match(frames[0], /\[ \] CONFLICT \(overwrites remote\)/);
   assert.match(frames[2], /\[ \] CONFLICT/);
-  assert.equal(await pickPushSelection(keyboard(["\x1b"], "Select changes to push").ctx, candidates), null);
+  assert.equal(await pickPushSelection(keyboard(["\x1b"], "Select config changes to push").ctx, candidates), null);
+});
+
+test("plugin TUI checklists support per-plugin selection for scan, pull, and push", async () => {
+  const scanRes = await pickPackageScanDecisions(
+    keyboard([" ", "\r"], "Select plugins to sync (packages.json)").ctx,
+    [
+      { identity: "npm:a", source: "npm:a", spec: "npm:a", isLocalPath: false, category: "recommended", reason: "npm package" },
+      { identity: "npm:b", source: "npm:b", spec: "npm:b", isLocalPath: false, category: "recommended", reason: "npm package" },
+      { identity: "./local", source: "./local", spec: "./local", isLocalPath: true, category: "default_ignore", reason: "Local path (machine-specific)" },
+    ],
+  );
+  assert.deepEqual(scanRes, { include: ["npm:b"], ignore: ["npm:a", "./local"] });
+
+  const pullRes = await pickPullPackages(
+    keyboard(["j", " ", "\r"], "Select plugins to install (from packages.json)").ctx,
+    [
+      { identity: "npm:a", source: "npm:a", remoteSpec: "npm:a", localSpec: null, status: "remote_added" },
+      { identity: "npm:b", source: "npm:b", remoteSpec: "npm:b", localSpec: null, status: "remote_added" },
+    ],
+  );
+  assert.deepEqual(pullRes, ["npm:a"]);
+
+  const pushRes = await pickPushPackages(
+    keyboard(["\r"], "Select plugin changes to push (packages.json)").ctx,
+    [
+      { identity: "npm:new", source: "npm:new", localSpec: "npm:new", remoteSpec: null, status: "local_added", isLocalPath: false },
+      { identity: "./local", source: "./local", localSpec: "./local", remoteSpec: null, status: "local_added", isLocalPath: true },
+      { identity: "npm:other-machine", source: "npm:other-machine", localSpec: null, remoteSpec: "npm:other-machine", status: "remote_only", isLocalPath: false },
+    ],
+  );
+  assert.deepEqual(pushRes, ["npm:new"]);
 });
 
 test("pull prompts describe symlinks, deletions and apply-to-remaining choices", async () => {
@@ -227,7 +274,7 @@ test("first init scans, records defaults, pushes selected files and protects an 
   a.write(fusion, "initial");
   a.write("private.log", "ignored");
   await bootstrap();
-  assert.deepEqual(a.mock.questions.map((question) => question.title), ["Confirm Private Repository", "Select files to sync", "Initial Push"]);
+  assert.deepEqual(a.mock.questions.map((question) => question.title), ["Confirm Private Repository", "Select config files to sync", "Initial Push"]);
   const manifest = readManifest(a.paths.repoManifestFile);
   assert.deepEqual(manifest.include, [fusion]);
   assert.deepEqual(manifest.ignore, ["private.log"]);
@@ -239,17 +286,27 @@ test("first init scans, records defaults, pushes selected files and protects an 
   assert.ok(existsSync(a.paths.stateFile));
 });
 
-test("restore backs up local settings, preserves self and machine keys, updates packages then reloads", async (t) => {
-  const { a, b, init, bootstrap } = setup(t);
-  a.write(settings, { theme: "dark", packages: ["npm:example"] });
-  await bootstrap();
+test("restore separates config and plugin selection, preserves local-only plugins, updates packages then reloads", async (t) => {
+  const { a, b, init, repo } = setup(t);
+  a.write(settings, { theme: "dark", packages: ["npm:example", "npm:optional"] });
+  // Confirm private repo, confirm plugin scan, confirm config scan, confirm initial push.
+  a.mock.confirmations.push(true, true, true, true);
+  await a.run(init);
+  assert.deepEqual(JSON.parse(git(repo, "show", "main:packages.json")), { version: 1, packages: ["npm:example", "npm:optional"] });
+  assert.deepEqual(JSON.parse(git(repo, "show", `main:agent/${settings}`)), { theme: "dark" });
+
   const self = { source: "npm:@rogeecn/pi-sync", extensions: ["./src/index.ts"] };
-  const before = { lastChangelogVersion: "local", packages: [self] };
+  const before = { lastChangelogVersion: "local", packages: [self, "npm:b-local-only"] };
   b.write(settings, before);
   b.mock.confirmations.push(true);
-  b.mock.answers.push(overwrite);
+  // Overwrite settings.json conflict; install npm:example, skip npm:optional.
+  b.mock.answers.push(overwrite, "Install", "Skip");
   await b.run(init);
-  assert.deepEqual(b.read(settings), { theme: "dark", packages: ["npm:example", self], lastChangelogVersion: "local" });
+  assert.deepEqual(b.read(settings), {
+    theme: "dark",
+    packages: [self, "npm:b-local-only", "npm:example"],
+    lastChangelogVersion: "local",
+  });
   const [backup] = readdirSync(b.paths.backupsDir);
   assert.deepEqual(JSON.parse(readFileSync(join(b.paths.backupsDir, backup, settings), "utf8")), before);
   assert.ok(b.reports.at(-1)?.lines.some((line) => line.includes(backup)));
@@ -272,11 +329,14 @@ test("skipping every initial restore conflict with no packages keeps Pi running"
   assert.equal(b.mock.reloads, 0);
 });
 
-test("failed package update with identical settings warns without reloading or losing state", async (t) => {
-  const { a, b, init, bootstrap } = setup(t, { exec: async () => ({ code: 1, stderr: "offline", stdout: "" }) });
-  for (const host of [a, b]) host.write(settings, { packages: ["npm:example"] });
-  await bootstrap();
+test("failed package update on new plugin install warns without reloading or losing state", async (t) => {
+  const { a, b, init } = setup(t, { exec: async () => ({ code: 1, stderr: "offline", stdout: "" }) });
+  a.write(settings, { theme: "dark", packages: ["npm:example"] });
+  a.mock.confirmations.push(true, true, true, true);
+  await a.run(init);
+  b.write(settings, { theme: "dark", packages: [] });
   b.mock.confirmations.push(true);
+  b.mock.answers.push("Install");
   await b.run(init);
   assert.ok(b.mock.notices.some((line) => /warning .*offline/.test(line)));
   assert.equal(b.mock.reloads, 0);
@@ -365,9 +425,9 @@ test("menu reflects initialization, scan cancellation keeps the manifest intact 
   assert.equal(a.reports.at(-1)?.title, "pi-sync help");
   a.mock.confirmations.push(true);
   await a.run(init);
-  assert.match(a.mock.notices.at(-1)!, /No unmanaged files found/);
+  assert.match(a.mock.notices.at(-1)!, /No unmanaged plugins or config files found/);
   a.write(fusion, "scanned");
-  a.mock.answers.push("scan - Scan & manage files");
+  a.mock.answers.push("scan - Scan & manage plugins & files");
   a.mock.confirmations.push(false);
   await a.run("");
   assert.deepEqual(a.mock.questions.at(-2)?.choices.map((line) => line.split(" ")[0]), ["status", "pull", "push", "scan", "init"]);
@@ -381,13 +441,16 @@ test("menu reflects initialization, scan cancellation keeps the manifest intact 
   assert.ok(a.reports.at(-1)?.lines.some((line) => line.includes("/sync pull")));
 });
 
-test("default agent directory uses plain pi update and restores identical packages before reload", async (t) => {
-  const { a, b, init, bootstrap } = setup(t);
-  for (const host of [a, b]) host.write(settings, { packages: ["npm:example"] });
-  await bootstrap();
+test("default agent directory uses plain pi update and installs selected packages before reload", async (t) => {
+  const { a, b, init } = setup(t);
+  a.write(settings, { packages: ["npm:example"] });
+  a.mock.confirmations.push(true, true, true, true);
+  await a.run(init);
+  b.write(settings, { packages: [] });
   process.env.PI_CODING_AGENT_DIR = b.agentDir;
   const calls: string[][] = [];
   b.mock.confirmations.push(true);
+  b.mock.answers.push("Install");
   const handle = createSyncCommandHandler({
     async exec(command, args) {
       calls.push([command, ...args]);

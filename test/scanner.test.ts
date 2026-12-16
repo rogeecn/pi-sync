@@ -69,8 +69,8 @@ test("all local runtime and generated-file rules sort after recommendations", (t
   const dirs = ["sessions", "npm", "install", "bin", "tmp", "cache", "logs", "node_modules", ".codegraph", ".git"];
   const files = [
     "trust.json", "mcp-project-approvals.json", "models-store.json", "crashes.json", ".DS_Store", "package.json",
-    "package-lock.json", "a.log", "a.bak", "a.tmp", "a-cache.json", "a.sqlite", "a.sqlite-wal", "b.db",
-    "b.db-shm", "a.lock", "a.pid",
+    "package-lock.json", "a.log", "a.log.1", "a.bak", "a.bak.2026", "a.backup", "a.old", "a.orig", "a.tmp",
+    "a.temp", "a.swp", "a~", "a-cache.json", "a.sqlite", "a.sqlite-wal", "b.db", "b.db-shm", "a.lock", "a.pid",
   ];
   for (const dir of dirs) mkdirSync(join(agent, dir));
   for (const file of [...files, "zz.json"]) writeFileSync(join(agent, file), "");
@@ -95,4 +95,33 @@ test("skips internal state and broken links and reports live symlink target kind
     { path: "config", kind: "file", isSymlink: true, category: "recommended", reason: "Plugin config" },
     { path: "skills/link", kind: "dir", isSymlink: true, category: "recommended", reason: "Skill" },
   ]);
+});
+
+test("ignores jsonl session files, cache dirs, and runtime-only plugin directories while keeping mixed config dirs", (t) => {
+  const { agent, manifest } = setup(t);
+  writeFileSync(join(agent, "run-history.jsonl"), '{"cmd":"test"}\n');
+  writeFileSync(join(agent, "events.ndjson"), "{}\n");
+  mkdirSync(join(agent, "web-search-cache"));
+  mkdirSync(join(agent, "missions"));
+  mkdirSync(join(agent, "pi-fusion/sidekick"), { recursive: true });
+  writeFileSync(join(agent, "pi-fusion/sidekick/01.jsonl"), '{"session":1}\n');
+  mkdirSync(join(agent, "fff/frecency"), { recursive: true });
+  writeFileSync(join(agent, "fff/frecency/data.mdb"), "binary");
+  mkdirSync(join(agent, "pi-web-access"));
+  writeFileSync(join(agent, "pi-web-access/last-seen-version.json"), "{}");
+  mkdirSync(join(agent, "context-prune"));
+  writeFileSync(join(agent, "context-prune/settings.json"), '{"enabled":true}\n');
+  writeFileSync(join(agent, "context-prune/usage.jsonl"), '{"tokens":1}\n');
+  mkdirSync(join(agent, "extensions"));
+  writeFileSync(join(agent, "extensions/trace.jsonl"), "{}\n");
+
+  const scanned = scanAgentDir(agent, manifest);
+  const byPath = new Map(scanned.map((entry) => [entry.path, entry]));
+  assert.equal(byPath.get("context-prune")?.category, "recommended");
+  for (const ignored of [
+    "run-history.jsonl", "events.ndjson", "web-search-cache", "missions",
+    "pi-fusion", "fff", "pi-web-access", "extensions/trace.jsonl",
+  ]) {
+    assert.equal(byPath.get(ignored)?.category, "default_ignore", `${ignored} should be default_ignore`);
+  }
 });

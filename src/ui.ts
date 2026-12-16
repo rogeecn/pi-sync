@@ -1,8 +1,10 @@
 import type { Component, KeybindingsManager } from "@earendil-works/pi-tui";
 import { Key, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import type { SyncEntryDiff, SyncStatusReport } from "./engine.ts";
+import { packageSource } from "./packages.ts";
+import type { PackagePullItem, PackagePushItem, PackageScanCandidate } from "./packages.ts";
 import type { ScanCandidate } from "./scanner.ts";
-import type { PullDecision } from "./types.ts";
+import type { PackageSpec, PullDecision } from "./types.ts";
 
 export interface SyncUIContext {
   mode: "tui" | "rpc" | "json" | "print";
@@ -22,6 +24,7 @@ export interface SyncUIContext {
 
 type ScanChoice = "include" | "ignore" | "skip";
 type ScanDecisions = { include: string[]; ignore: string[] };
+type PackageScanDecisions = { include: PackageSpec[]; ignore: string[] };
 
 interface Checklist<T> {
   title: string;
@@ -62,6 +65,45 @@ function checklist<T>(ctx: SyncUIContext, list: Checklist<T>): Promise<T | null>
   }, { blocked: { kind: "question", message: list.title } });
 }
 
+export async function pickPackageScanDecisions(
+  ctx: SyncUIContext, candidates: PackageScanCandidate[],
+): Promise<PackageScanDecisions | null> {
+  const choices: ScanChoice[] = candidates.map((item) => item.category === "recommended" ? "include" : "ignore");
+  const submit = (): PackageScanDecisions => {
+    const result: PackageScanDecisions = { include: [], ignore: [] };
+    choices.forEach((choice, i) => {
+      if (choice === "include") result.include.push(candidates[i].spec);
+      else if (choice === "ignore") result.ignore.push(candidates[i].identity);
+    });
+    return result;
+  };
+  if (!candidates.length) return submit();
+  if (ctx.mode !== "tui") {
+    const defaults = submit();
+    const message = `Include ${defaults.include.length} plugin(s) in packages.json and ignore ${defaults.ignore.length}?\n` +
+      defaults.include.map(packageSource).join("\n");
+    return await ctx.ui.confirm("Select plugins to sync (packages.json)", message) ? defaults : null;
+  }
+  const marks = { include: "[+]", ignore: "[-]", skip: "[ ]" };
+  const next: Record<ScanChoice, ScanChoice> = { include: "ignore", ignore: "skip", skip: "include" };
+  return checklist(ctx, {
+    title: "Select plugins to sync (packages.json)",
+    help: "Space cycle · i include · x ignore · u undecided",
+    length: candidates.length,
+    row(i) {
+      const { source, reason } = candidates[i];
+      return `${marks[choices[i]]} ${source}  ${reason}`;
+    },
+    change(i, key) {
+      if (key === " ") choices[i] = next[choices[i]];
+      if (key === "i") choices[i] = "include";
+      if (key === "x") choices[i] = "ignore";
+      if (key === "u") choices[i] = "skip";
+    },
+    submit,
+  });
+}
+
 export async function pickScanDecisions(ctx: SyncUIContext, candidates: ScanCandidate[]): Promise<ScanDecisions | null> {
   const choices: ScanChoice[] = candidates.map((item) => item.category === "recommended" ? "include" : "ignore");
   const submit = () => {
@@ -74,14 +116,14 @@ export async function pickScanDecisions(ctx: SyncUIContext, candidates: ScanCand
   if (!candidates.length) return submit();
   if (ctx.mode !== "tui") {
     const defaults = submit();
-    const message = `Include ${defaults.include.length} recommended files and ignore ${defaults.ignore.length} others?\n` +
+    const message = `Include ${defaults.include.length} recommended config(s) and ignore ${defaults.ignore.length} others?\n` +
       defaults.include.join("\n");
-    return await ctx.ui.confirm("Select files to sync", message) ? defaults : null;
+    return await ctx.ui.confirm("Select config files to sync", message) ? defaults : null;
   }
   const marks = { include: "[+]", ignore: "[-]", skip: "[ ]" };
   const next: Record<ScanChoice, ScanChoice> = { include: "ignore", ignore: "skip", skip: "include" };
   return checklist(ctx, {
-    title: "Select files to sync",
+    title: "Select config files to sync (sync-manifest.json)",
     help: "Space cycle · i include · x ignore · u undecided",
     length: candidates.length,
     row(i) {
@@ -93,6 +135,76 @@ export async function pickScanDecisions(ctx: SyncUIContext, candidates: ScanCand
       if (key === "i") choices[i] = "include";
       if (key === "x") choices[i] = "ignore";
       if (key === "u") choices[i] = "skip";
+    },
+    submit,
+  });
+}
+
+export async function pickPullPackages(ctx: SyncUIContext, items: PackagePullItem[]): Promise<string[] | null> {
+  const checked = items.map(() => true);
+  const submit = () => items.filter((_, i) => checked[i]).map((item) => item.identity);
+  const label = (item: PackagePullItem) => item.status === "remote_modified"
+    ? `update   ${item.source} (was ${packageSource(item.localSpec)})`
+    : `install  ${item.source}`;
+  if (!items.length) return [];
+  if (ctx.mode !== "tui") {
+    for (const [i, item] of items.entries()) {
+      const action = item.status === "remote_modified" ? "Update" : "Install";
+      const answer = await ctx.ui.select(label(item), [action, "Skip"]);
+      if (answer === undefined) return null;
+      checked[i] = answer === action;
+    }
+    return submit();
+  }
+  return checklist(ctx, {
+    title: "Select plugins to install (from packages.json)",
+    help: "Space toggle · a toggle all",
+    length: items.length,
+    row: (i) => `${checked[i] ? "[x]" : "[ ]"} ${label(items[i])}`,
+    change(i, key) {
+      if (key === " ") checked[i] = !checked[i];
+      if (key === "a") {
+        const select = checked.some((value) => !value);
+        checked.fill(select);
+      }
+    },
+    submit,
+  });
+}
+
+export async function pickPushPackages(ctx: SyncUIContext, candidates: PackagePushItem[]): Promise<string[] | null> {
+  const isDefaultChecked = (item: PackagePushItem) =>
+    (item.status === "local_added" && !item.isLocalPath) || item.status === "local_modified";
+  const checked = candidates.map(isDefaultChecked);
+  const submit = () => candidates.filter((_, i) => checked[i]).map((item) => item.identity);
+  const label = (item: PackagePushItem) => {
+    if (item.status === "remote_only") return `REMOVE from remote  ${item.source} (not installed locally)`;
+    if (item.status === "local_modified") return `update  ${item.source} (remote: ${packageSource(item.remoteSpec)})`;
+    return `add     ${item.source}${item.isLocalPath ? " (local path, machine-specific)" : ""}`;
+  };
+  if (!candidates.length) return [];
+  if (ctx.mode !== "tui") {
+    for (const [i, item] of candidates.entries()) {
+      const choices = checked[i] ? ["Push", "Skip"] : ["Skip", "Push"];
+      const answer = await ctx.ui.select(label(item), choices);
+      if (answer === undefined) return null;
+      checked[i] = answer === "Push";
+    }
+    return submit();
+  }
+  return checklist(ctx, {
+    title: "Select plugin changes to push (packages.json)",
+    help: "Space toggle · a toggle all installable additions/updates",
+    length: candidates.length,
+    row: (i) => `${checked[i] ? "[x]" : "[ ]"} ${label(candidates[i])}`,
+    change(i, key) {
+      if (key === " ") checked[i] = !checked[i];
+      if (key === "a") {
+        const select = candidates.some((item, n) => isDefaultChecked(item) && !checked[n]);
+        candidates.forEach((item, n) => {
+          if (isDefaultChecked(item)) checked[n] = select;
+        });
+      }
     },
     submit,
   });
@@ -114,7 +226,7 @@ export async function pickPushSelection(ctx: SyncUIContext, candidates: SyncEntr
     return submit();
   }
   return checklist(ctx, {
-    title: "Select changes to push",
+    title: "Select config changes to push",
     help: "Space toggle · a toggle all non-conflicts",
     length: candidates.length,
     row: (i) => `${checked[i] ? "[x]" : "[ ]"} ${label(candidates[i])}`,
@@ -162,7 +274,25 @@ export function formatStatusReport(report: SyncStatusReport): string[] {
   ];
   if (!report.hasRemoteBranch) lines.push("No remote branch yet.");
   if (report.behind) lines.push("Run /sync pull to fetch the latest configurations.");
-  if (report.manifestDirty) lines.push("Uncommitted changes in the sync mirror (manifest or files).");
+  if (report.manifestDirty) lines.push("Uncommitted changes in the sync mirror (manifest, packages, or files).");
+
+  // Plugins (packages.json) section
+  const { packagePull, packagePush } = report;
+  const pushAddUpdate = packagePush.candidates.filter((item) => item.status !== "remote_only");
+  lines.push(
+    `Plugins (packages.json)  ${packagePull.alreadyInstalled.length} synced · ${packagePull.installable.length} to install/update · ${pushAddUpdate.length} local to push · ${packagePull.localOnly.length} local-only`,
+  );
+  if (!packagePull.hasPackagesFile && packagePull.fromLegacySettings) {
+    lines.push("  Legacy packages found in settings.json · Run /sync push to migrate to packages.json");
+  }
+  for (const item of packagePull.installable) {
+    lines.push(`  [pull:${item.status === "remote_modified" ? "update" : "install"}] ${item.source}`);
+  }
+  for (const item of pushAddUpdate) {
+    lines.push(`  [push:${item.status === "local_modified" ? "update" : "add"}] ${item.source}`);
+  }
+
+  // Config files (sync-manifest.json) section
   for (const [label, prefix] of [
     ["Conflicts", "conflict"], ["Remote changes", "remote_"], ["Local changes", "local_"], ["Unchanged", "unchanged"],
   ]) {

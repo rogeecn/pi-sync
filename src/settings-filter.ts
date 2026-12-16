@@ -17,6 +17,7 @@ function formatSettings(settings: Settings): string {
 export function stripSettingsNoise(rawJson: string, ignoreKeys: string[]): string {
   const settings = parseSettings(rawJson);
   if (!settings) return rawJson;
+  delete settings.packages;
   for (const key of ignoreKeys) delete settings[key];
   return formatSettings(settings);
 }
@@ -43,21 +44,17 @@ export function mergeSettingsOnPull(
   localRaw: string | null,
   remoteRaw: string,
   ignoreKeys: string[],
-  selfHints: string[] = [],
+  _selfHints: string[] = [],
 ): string {
   const merged = parseSettings(remoteRaw);
   if (!merged) return remoteRaw;
+  // Packages are synced separately via packages.json; never let settings.json pull alter local packages.
+  delete merged.packages;
   const local = parseSettings(localRaw);
   if (local) {
-    for (const key of ignoreKeys) {
+    for (const key of ["packages", ...ignoreKeys]) {
       const descriptor = Object.getOwnPropertyDescriptor(local, key);
       if (descriptor) Object.defineProperty(merged, key, descriptor);
-    }
-    const isSelf = (entry: unknown) => isSelfPackageEntry(entry, selfHints);
-    const localSelf = Array.isArray(local.packages) ? local.packages.find(isSelf) : undefined;
-    if (localSelf !== undefined) {
-      const packages = Array.isArray(merged.packages) ? merged.packages : [];
-      if (!packages.some(isSelf)) merged.packages = [...packages, localSelf];
     }
   }
   return formatSettings(merged);
