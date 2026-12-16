@@ -173,9 +173,9 @@ export async function pickPullPackages(ctx: SyncUIContext, items: PackagePullIte
 }
 
 export async function pickPushPackages(ctx: SyncUIContext, candidates: PackagePushItem[]): Promise<string[] | null> {
-  const isDefaultChecked = (item: PackagePushItem) =>
+  const isBulkSelectable = (item: PackagePushItem) =>
     (item.status === "local_added" && !item.isLocalPath) || item.status === "local_modified";
-  const checked = candidates.map(isDefaultChecked);
+  const checked = candidates.map(() => false);
   const submit = () => candidates.filter((_, i) => checked[i]).map((item) => item.identity);
   const label = (item: PackagePushItem) => {
     if (item.status === "remote_only") return `REMOVE from remote  ${item.source} (not installed locally)`;
@@ -185,8 +185,7 @@ export async function pickPushPackages(ctx: SyncUIContext, candidates: PackagePu
   if (!candidates.length) return [];
   if (ctx.mode !== "tui") {
     for (const [i, item] of candidates.entries()) {
-      const choices = checked[i] ? ["Push", "Skip"] : ["Skip", "Push"];
-      const answer = await ctx.ui.select(label(item), choices);
+      const answer = await ctx.ui.select(label(item), ["Skip", "Push"]);
       if (answer === undefined) return null;
       checked[i] = answer === "Push";
     }
@@ -200,9 +199,9 @@ export async function pickPushPackages(ctx: SyncUIContext, candidates: PackagePu
     change(i, key) {
       if (key === " ") checked[i] = !checked[i];
       if (key === "a") {
-        const select = candidates.some((item, n) => isDefaultChecked(item) && !checked[n]);
+        const select = candidates.some((item, n) => isBulkSelectable(item) && !checked[n]);
         candidates.forEach((item, n) => {
-          if (isDefaultChecked(item)) checked[n] = select;
+          if (isBulkSelectable(item)) checked[n] = select;
         });
       }
     },
@@ -211,15 +210,14 @@ export async function pickPushPackages(ctx: SyncUIContext, candidates: PackagePu
 }
 
 export async function pickPushSelection(ctx: SyncUIContext, candidates: SyncEntryDiff[]): Promise<string[] | null> {
-  const checked = candidates.map((item) => item.status !== "conflict");
+  const checked = candidates.map(() => false);
   const submit = () => candidates.filter((_, i) => checked[i]).map((item) => item.path);
   const label = (item: SyncEntryDiff) => item.status === "conflict"
     ? `CONFLICT (overwrites remote)  ${item.path}` : `${item.path}  ${item.status}`;
   if (!candidates.length) return [];
   if (ctx.mode !== "tui") {
     for (const [i, item] of candidates.entries()) {
-      const choices = checked[i] ? ["Push", "Skip"] : ["Skip", "Push"];
-      const answer = await ctx.ui.select(label(item), choices);
+      const answer = await ctx.ui.select(label(item), ["Skip", "Push"]);
       if (answer === undefined) return null;
       checked[i] = answer === "Push";
     }

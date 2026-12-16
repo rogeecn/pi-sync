@@ -1,6 +1,6 @@
 {
   "name": "@rogeecn/pi-sync",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Sync Pi plugins and configurations across machines via a private Git repository",
   "type": "module",
   "private": false,

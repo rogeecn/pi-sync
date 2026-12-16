@@ -120,19 +120,19 @@ export function createSyncCommandHandler(deps: SyncCommandDeps = {}) {
       }
     }
 
-    async function scan() {
+    async function scan(scope: { packages?: boolean; files?: boolean } = {}) {
       if (!await initialized()) throw new Error("Not initialized. Run /sync init first.");
       const manifest = readManifest(paths.repoManifestFile);
       const remotePackages = existsSync(paths.repoPackagesFile)
         ? readPackagesFile(paths.repoPackagesFile, selfHints).packages
         : [];
-      const packageCandidates = scanLocalPackages(
+      const packageCandidates = scope.packages === false ? [] : scanLocalPackages(
         readLocalPackages(agentDir),
         remotePackages,
         manifest.ignorePackages,
         selfHints,
       );
-      const fileCandidates = scanAgentDir(agentDir, manifest);
+      const fileCandidates = scope.files === false ? [] : scanAgentDir(agentDir, manifest);
       if (!packageCandidates.length && !fileCandidates.length) {
         ctx.ui.notify("No unmanaged plugins or config files found.", "info");
         return { includeFiles: 0, ignoreFiles: 0, includePackages: 0, ignorePackages: 0 };
@@ -230,7 +230,7 @@ export function createSyncCommandHandler(deps: SyncCommandDeps = {}) {
       if (plan.unmanagedRecommended.length && await ctx.ui.confirm(
         "Review new config files", `Review ${plan.unmanagedRecommended.length} new recommended config file(s) before pushing?`,
       )) {
-        if (await scan() === null) return;
+        if (await scan({ packages: false, files: true }) === null) return;
         plan = await preparePush(options);
         if (blocked(plan)) return;
       }

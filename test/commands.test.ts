@@ -141,12 +141,17 @@ test("scan TUI cycles choices, honors shortcuts, scrolls and truncates every lin
   assert.equal(await pickScanDecisions(keyboard(["\x1b"], "Select config files to sync (sync-manifest.json)").ctx, candidates), null);
 });
 
-test("push TUI protects conflicts from bulk toggles and allows explicit selection", async () => {
+test("push TUI starts unchecked, protects conflicts from bulk toggles, and allows explicit selection", async () => {
   const candidates = [entry(fusion, "local_added"), entry(local, "local_deleted"), entry(settings, "conflict")];
-  const { ctx, frames } = keyboard(["a", "a", "j", " ", "j", " ", "\r"], "Select config changes to push");
+  assert.deepEqual(await pickPushSelection(keyboard(["\r"], "Select config changes to push").ctx, candidates), []);
+  const { ctx, frames } = keyboard(["a", "j", " ", "j", " ", "\r"], "Select config changes to push");
   assert.deepEqual(await pickPushSelection(ctx, candidates), [fusion, settings]);
+  assert.match(frames[0], /\[ \] pi-fusion\.json/);
+  assert.match(frames[0], /\[ \] local-acp\.json/);
   assert.match(frames[0], /\[ \] CONFLICT \(overwrites remote\)/);
-  assert.match(frames[2], /\[ \] CONFLICT/);
+  assert.match(frames[1], /\[x\] pi-fusion\.json/);
+  assert.match(frames[1], /\[x\] local-acp\.json/);
+  assert.match(frames[1], /\[ \] CONFLICT/);
   assert.equal(await pickPushSelection(keyboard(["\x1b"], "Select config changes to push").ctx, candidates), null);
 });
 
@@ -170,13 +175,18 @@ test("plugin TUI checklists support per-plugin selection for scan, pull, and pus
   );
   assert.deepEqual(pullRes, ["npm:a"]);
 
+  const pushCandidates = [
+    { identity: "npm:new", source: "npm:new", localSpec: "npm:new", remoteSpec: null, status: "local_added" as const, isLocalPath: false },
+    { identity: "./local", source: "./local", localSpec: "./local", remoteSpec: null, status: "local_added" as const, isLocalPath: true },
+    { identity: "npm:other-machine", source: "npm:other-machine", localSpec: null, remoteSpec: "npm:other-machine", status: "remote_only" as const, isLocalPath: false },
+  ];
+  assert.deepEqual(
+    await pickPushPackages(keyboard(["\r"], "Select plugin changes to push (packages.json)").ctx, pushCandidates),
+    [],
+  );
   const pushRes = await pickPushPackages(
-    keyboard(["\r"], "Select plugin changes to push (packages.json)").ctx,
-    [
-      { identity: "npm:new", source: "npm:new", localSpec: "npm:new", remoteSpec: null, status: "local_added", isLocalPath: false },
-      { identity: "./local", source: "./local", localSpec: "./local", remoteSpec: null, status: "local_added", isLocalPath: true },
-      { identity: "npm:other-machine", source: "npm:other-machine", localSpec: null, remoteSpec: "npm:other-machine", status: "remote_only", isLocalPath: false },
-    ],
+    keyboard(["a", "\r"], "Select plugin changes to push (packages.json)").ctx,
+    pushCandidates,
   );
   assert.deepEqual(pushRes, ["npm:new"]);
 });
@@ -462,6 +472,52 @@ test("default agent directory uses plain pi update and installs selected package
   assert.deepEqual(calls, [["pi", "update", "--extensions"]]);
   assert.equal(b.mock.reloads, 1);
   assert.ok(b.mock.notices.some((line) => line.includes("packages updated")));
+});
+
+test("subsequent push after init starts unchecked so items deselected on init are not pushed again", async (t) => {
+  const { a, init, repo } = setup(t);
+  a.write(settings, { theme: "dark", packages: ["npm:keep", "npm:skip-on-init"] });
+  a.write(fusion, "v1");
+  a.write(local, "local-only");
+
+  // Run init in TUI mode: keep npm:keep, mark npm:skip-on-init undecided (u); keep pi-fusion & settings, mark local-acp undecided (u).
+  const keyQueues: Record<string, string[]> = {
+    "Select plugins to sync (packages.json)": ["j", "u", "\r"],
+    "Select config files to sync (sync-manifest.json)": ["u", "\r"],
+    "Select config changes to push": [" ", "\r"],
+    "Select plugin changes to push (packages.json)": ["\r"],
+  };
+  a.mock.ctx.mode = "tui";
+  a.mock.ctx.ui.custom = async (factory, options) => new Promise((resolve) => {
+    const keys = keyQueues[options.blocked.message];
+    assert.ok(keys, `Unexpected custom prompt: ${options.blocked.message}`);
+    const component = factory({ terminal: { rows: 25 }, requestRender() {} }, { fg: (_, text) => text }, getKeybindings(), resolve);
+    for (const key of keys) {
+      component.render(90);
+      component.handleInput?.(key);
+    }
+  });
+  a.mock.confirmations.push(true, true);
+  await a.run(init);
+  assert.deepEqual(JSON.parse(git(repo, "show", "main:packages.json")), { version: 1, packages: ["npm:keep"] });
+  assert.deepEqual(readManifest(a.paths.repoManifestFile).include, [fusion, settings]);
+
+  // Modify pi-fusion.json and run subsequent push: decline reviewing unmanaged files, select only pi-fusion, press Enter on plugins.
+  a.write(fusion, "v2");
+  a.mock.confirmations.push(false);
+  await a.run("push");
+  assert.equal(JSON.parse(git(repo, "show", `main:agent/${fusion}`)), "v2");
+  assert.deepEqual(JSON.parse(git(repo, "show", "main:packages.json")), { version: 1, packages: ["npm:keep"] });
+  assert.equal(git(repo, "ls-tree", "main", `agent/${local}`), "");
+
+  // Even when confirming "Review new config files" during push, package scan is not reopened and Enter on push selects nothing.
+  keyQueues["Select config files to sync (sync-manifest.json)"] = ["u", "\r"];
+  keyQueues["Select plugin changes to push (packages.json)"] = ["\r"];
+  delete keyQueues["Select plugins to sync (packages.json)"];
+  a.mock.confirmations.push(true);
+  await a.run("push");
+  assert.match(a.mock.notices.at(-1)!, /No changes selected to push/);
+  assert.deepEqual(JSON.parse(git(repo, "show", "main:packages.json")), { version: 1, packages: ["npm:keep"] });
 });
 
 test("extension registers only a command and transcript renderer with completions", async () => {
