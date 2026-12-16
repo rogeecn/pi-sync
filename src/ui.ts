@@ -210,14 +210,14 @@ export async function pickPushPackages(ctx: SyncUIContext, candidates: PackagePu
 }
 
 export async function pickPushSelection(ctx: SyncUIContext, candidates: SyncEntryDiff[]): Promise<string[] | null> {
-  const checked = candidates.map(() => false);
+  const checked = candidates.map((item) => item.status === "local_modified");
   const submit = () => candidates.filter((_, i) => checked[i]).map((item) => item.path);
   const label = (item: SyncEntryDiff) => item.status === "conflict"
     ? `CONFLICT (overwrites remote)  ${item.path}` : `${item.path}  ${item.status}`;
   if (!candidates.length) return [];
   if (ctx.mode !== "tui") {
     for (const [i, item] of candidates.entries()) {
-      const answer = await ctx.ui.select(label(item), ["Skip", "Push"]);
+      const answer = await ctx.ui.select(label(item), checked[i] ? ["Push", "Skip"] : ["Skip", "Push"]);
       if (answer === undefined) return null;
       checked[i] = answer === "Push";
     }

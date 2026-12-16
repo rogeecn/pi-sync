@@ -141,7 +141,14 @@ test("scan TUI cycles choices, honors shortcuts, scrolls and truncates every lin
   assert.equal(await pickScanDecisions(keyboard(["\x1b"], "Select config files to sync (sync-manifest.json)").ctx, candidates), null);
 });
 
-test("push TUI starts unchecked, protects conflicts from bulk toggles, and allows explicit selection", async () => {
+test("push TUI preselects only local modifications and allows deselection", async () => {
+  const candidates = [entry(fusion, "local_modified"), entry(local, "local_added"), entry(settings, "conflict")];
+  const pick = (keys: string[]) => pickPushSelection(keyboard(keys, "Select config changes to push").ctx, candidates);
+  assert.deepEqual(await pick(["\r"]), [fusion]);
+  assert.deepEqual(await pick([" ", "\r"]), []);
+});
+
+test("push TUI leaves additions and deletions unchecked and protects conflicts from bulk toggles", async () => {
   const candidates = [entry(fusion, "local_added"), entry(local, "local_deleted"), entry(settings, "conflict")];
   assert.deepEqual(await pickPushSelection(keyboard(["\r"], "Select config changes to push").ctx, candidates), []);
   const { ctx, frames } = keyboard(["a", "j", " ", "j", " ", "\r"], "Select config changes to push");
@@ -474,7 +481,7 @@ test("default agent directory uses plain pi update and installs selected package
   assert.ok(b.mock.notices.some((line) => line.includes("packages updated")));
 });
 
-test("subsequent push after init starts unchecked so items deselected on init are not pushed again", async (t) => {
+test("subsequent push defaults to modified tracked configs and skips items deselected on init", async (t) => {
   const { a, init, repo } = setup(t);
   a.write(settings, { theme: "dark", packages: ["npm:keep", "npm:skip-on-init"] });
   a.write(fusion, "v1");
@@ -484,7 +491,7 @@ test("subsequent push after init starts unchecked so items deselected on init ar
   const keyQueues: Record<string, string[]> = {
     "Select plugins to sync (packages.json)": ["j", "u", "\r"],
     "Select config files to sync (sync-manifest.json)": ["u", "\r"],
-    "Select config changes to push": [" ", "\r"],
+    "Select config changes to push": ["\r"],
     "Select plugin changes to push (packages.json)": ["\r"],
   };
   a.mock.ctx.mode = "tui";
