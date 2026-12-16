@@ -1,0 +1,27 @@
+{
+  "name": "@rogeecn/pi-sync",
+  "version": "0.1.0",
+  "description": "Sync Pi plugins and configurations across machines via a private Git repository",
+  "type": "module",
+  "private": false,
+  "keywords": ["pi-package"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rogeecn/pi-sync.git"
+  },
+  "files": ["src", "README.md"],
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3"
+  }
+}
